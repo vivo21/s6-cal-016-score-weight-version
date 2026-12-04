@@ -7,5 +7,7 @@ dist/
 .env
 .env.local
 *.log
+# 自查报告含工单原文，只在交付包内传递，不进 public 仓库（同 p2132 的 AC-TEST-MAP 先例）
+SELF-CHECK.md
 .venv/
 venv/
