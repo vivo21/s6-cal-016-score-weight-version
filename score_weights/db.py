@@ -6,6 +6,7 @@ import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from .guards import install_immutable_guard
 from .models import Base
 
 
@@ -29,6 +30,11 @@ def get_engine():
     if _engine is None:
         _engine = create_engine(pg_url(), pool_pre_ping=True)
         _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
+        # Installed here, once, because this factory is what the application
+        # actually uses. The trigger alone cannot cover everything: it looks at
+        # OLD.status, so "enters approved carrying a payload edit in the same
+        # flush" slips past it — that path is the ORM guard's job.
+        install_immutable_guard(_SessionLocal)
     return _engine
 
 

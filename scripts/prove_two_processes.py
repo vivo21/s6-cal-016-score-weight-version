@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,8 +32,26 @@ HEALTH_T = {"active_min": 60, "silent_max": 30, "silent_days": 90}
 V1 = [30, 25, 20, 15, 10]
 V2 = [30, 30, 15, 15, 10]
 
-WARMED = ROOT / ".proof_warmed"
-PUBLISHED = ROOT / ".proof_published"
+def _run_dir() -> Path:
+    """Per-run handshake directory.
+
+    A fixed path in the repo had to be deleted at the start and end of every run.
+    On a host with extended-delete protection, that repeated `unlink` is exactly
+    what trips SAFE_DELETE_BULK_CONFIRM_REQUIRED once enough runs accumulate in a
+    session — the proof then fails for a reason that has nothing to do with the
+    code under test. A fresh temp dir per run needs no deletion at all and keeps
+    the working tree clean.
+    """
+    d = os.environ.get("PROOF_DIR")
+    if d:
+        return Path(d)
+    created = Path(tempfile.mkdtemp(prefix="p2216-proof-"))
+    os.environ["PROOF_DIR"] = str(created)  # inherited by the child process
+    return created
+
+
+WARMED: Path
+PUBLISHED: Path
 
 
 def _wipe_and_seed_v1() -> None:
@@ -55,6 +74,19 @@ def _wipe_and_seed_v1() -> None:
         s.commit()
 
 
+def _write_handshake(path: Path, payload: str) -> None:
+    """Publish a handshake file atomically.
+
+    `write_text` creates the file first and writes the bytes after, so a poller
+    that reacts to `.exists()` can read '' in that window — on Windows this made
+    the proof fail roughly once in twenty runs with
+    `ValueError: could not convert string to float: ''`.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, path)  # atomic on NTFS and POSIX: absent, or complete
+
+
 def role_child() -> int:
     from score_weights.reader import WeightCache, _load_from_db, make_default_bus
 
@@ -64,13 +96,21 @@ def role_child() -> int:
     if first.version_no != 1:
         print("child_aborted: expected to warm on v1 before any switch", flush=True)
         return 2
-    WARMED.write_text(str(first.version_no), encoding="utf-8")
+    _write_handshake(WARMED, str(first.version_no))
 
     # Poll ONLY the cache from here: with a 60s TTL, the cache can only learn
     # about v2 through the Redis invalidation message.
-    while not PUBLISHED.exists():
-        time.sleep(0.01)
-    published_at = float(PUBLISHED.read_text(encoding="utf-8"))
+    published_at: float | None = None
+    give_up = time.monotonic() + 30.0
+    while published_at is None:
+        try:
+            published_at = float(PUBLISHED.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            # absent, or seen between create and write: keep waiting
+            if time.monotonic() > give_up:
+                print("child_aborted: publish handshake never arrived", flush=True)
+                return 2
+            time.sleep(0.01)
     deadline = published_at + 1.0
     while time.time() < deadline:
         aw = cache.get(ORG, "health")
@@ -96,9 +136,6 @@ def role_parent() -> int:
     from score_weights.service import activate, approve, create_version, submit
 
     _wipe_and_seed_v1()
-    for f in (WARMED, PUBLISHED):
-        if f.exists():
-            f.unlink()
 
     child = subprocess.Popen(
         [sys.executable, str(Path(__file__)), "child"], env=os.environ.copy()
@@ -123,7 +160,7 @@ def role_parent() -> int:
 
         t0 = time.time()
         publish_switch(ORG, "health", 2)
-        PUBLISHED.write_text(str(t0), encoding="utf-8")
+        _write_handshake(PUBLISHED, str(t0))
         print(f"parent_published_version=2 at={t0:.3f}", flush=True)
 
         rc = child.wait(timeout=30)
@@ -142,12 +179,13 @@ def role_parent() -> int:
     finally:
         if child.poll() is None:
             child.kill()
-        for f in (WARMED, PUBLISHED):
-            if f.exists():
-                f.unlink()
 
 
 def main() -> int:
+    global WARMED, PUBLISHED
+    run_dir = _run_dir()
+    WARMED = run_dir / "warmed"
+    PUBLISHED = run_dir / "published"
     role = sys.argv[1] if len(sys.argv) > 1 else "parent"
     return role_child() if role == "child" else role_parent()
 

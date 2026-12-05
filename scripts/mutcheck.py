@@ -79,6 +79,12 @@ MUTATIONS = [
         'IMMUTABLE_FIELDS = ("weights", "thresholds")',
         'IMMUTABLE_FIELDS = ("weights",)',
     ),
+    (
+        "wiring: guard not installed in the production session factory",
+        "score_weights/db.py",
+        "        install_immutable_guard(_SessionLocal)\n",
+        "",
+    ),
 
     # -- validation gates ---------------------------------------------------------
     (

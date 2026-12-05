@@ -329,36 +329,118 @@ def test_active_row_without_effective_at_rejected_by_check(session, clean_rows):
 # ── advisory-lock numbering under concurrency ────────────────────────────────
 
 
-def test_concurrent_numbering_gets_adjacent_versions(test_url):
-    """Two sessions create versions at the same time: the advisory lock hands one
-    n and the other n+1 instead of colliding on the unique constraint."""
+def test_numbering_waits_for_the_advisory_lock(test_url, clean_rows):
+    """A second transaction must WAIT while the first holds the (org, kind)
+    numbering lock.
+
+    The earlier version of this test started two threads and only asserted the
+    numbers they ended up with. Under the "lock dropped" mutation those threads
+    often serialise by luck, get [1, 2] anyway, and the test passes — so the
+    mutant lived whenever thread B happened to commit after thread A. Asserting
+    the *block itself* is what makes the guarantee testable: with the lock the
+    waiter cannot produce a number until the holder commits; without it, the
+    waiter returns 1 immediately.
+    """
     import threading
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from score_weights.service import create_version
+    from score_weights.service import _next_version_no
 
     engine = create_engine(test_url)
     S = sessionmaker(bind=engine, expire_on_commit=False)
-    results: list[int] = []
-    errors: list[Exception] = []
+    holder = S()
+    waiter_numbers: list[int] = []
+    entered = threading.Event()
+    returned = threading.Event()
 
-    def worker(tag: str):
+    def waiter():
         s = S()
         try:
-            v = create_version(s, ORG, "health", HEALTH_V, HEALTH_T, submitted_by=tag)
-            results.append(v.version_no)
-            s.commit()
-        except Exception as exc:  # noqa: BLE001
-            errors.append(exc)
-            s.rollback()
+            entered.set()
+            waiter_numbers.append(_next_version_no(s, ORG, "health"))
+            returned.set()
         finally:
+            s.rollback()
             s.close()
 
-    t1 = threading.Thread(target=worker, args=("a",))
-    t2 = threading.Thread(target=worker, args=("b",))
-    t1.start(); t2.start(); t1.join(); t2.join()
-    engine.dispose()
-    assert not errors, errors
-    assert sorted(results) == [1, 2]
+    try:
+        assert _next_version_no(holder, ORG, "health") == 1  # takes the xact lock
+        t = threading.Thread(target=waiter)
+        t.start()
+        assert entered.wait(5), "waiter thread never started"
+        # One second is far beyond the lock's own latency: if the waiter is not
+        # blocked here, nothing is serialising the counter.
+        assert not returned.wait(1.0), (
+            "a second transaction got a version_no while the first still held the lock"
+        )
+        holder.add(
+            ScoreWeightVersion(
+                org_id=uuid.UUID(ORG),
+                kind="health",
+                version_no=1,
+                weights=list(HEALTH_V),
+                thresholds=dict(HEALTH_T),
+                missing_policy="neutral",
+                status="candidate",
+                submitted_by="lock-holder",
+                created_by="lock-holder",
+            )
+        )
+        holder.flush()
+        holder.commit()  # releases the transaction-scoped advisory lock
+        assert returned.wait(30), "waiter never resumed after the lock was released"
+        t.join(30)
+        assert waiter_numbers == [2]  # adjacent, not a recycled 1
+    finally:
+        holder.rollback()
+        holder.close()
+        engine.dispose()
+
+
+# ── production wiring: the factory the application actually uses ─────────────
+#
+# Every test above builds its own sessionmaker and calls install_immutable_guard()
+# by hand. That is exactly why the missing production wiring went unnoticed: the
+# suite proved the guard works, never that it is installed outside tests.
+
+
+def test_production_session_factory_blocks_approval_smuggle(seeded, test_url, monkeypatch):
+    """A row must not ride into `approved` carrying a payload edit in the same
+    flush — asserted through db.session_factory(), not a hand-built session."""
+    from score_weights import db as weights_db
+
+    monkeypatch.setenv("SWE_PG_URL", test_url)
+    weights_db.reset_engine()
+    session = weights_db.session_factory()()
+    try:
+        v = create_version(session, ORG, "health", list(HEALTH_V), HEALTH_T, submitted_by="cal")
+        submit(session, v)
+        approve(session, v, "boss")          # pending_approval -> approved, not flushed yet
+        v.weights = [25, 25, 25, 15, 10]     # last-second tweak smuggled into the approval flush
+        with pytest.raises(ImmutableAfterApproval):
+            session.flush()
+    finally:
+        session.rollback()
+        session.close()
+        weights_db.reset_engine()
+
+
+def test_production_session_factory_still_allows_status_transitions(seeded, test_url, monkeypatch):
+    """Control for the test above: installing the guard must not freeze the
+    lifecycle. Retiring an active row stays legal through the same factory."""
+    from score_weights import db as weights_db
+
+    monkeypatch.setenv("SWE_PG_URL", test_url)
+    weights_db.reset_engine()
+    session = weights_db.session_factory()()
+    try:
+        v = get_active(session, ORG, "health")
+        assert v is not None
+        v.status = "retired"
+        session.flush()  # no ImmutableAfterApproval
+    finally:
+        session.rollback()
+        session.close()
+        weights_db.reset_engine()

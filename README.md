@@ -63,6 +63,7 @@ match 权重是对象（`行业/区域/规模/需求文本/历史` 这类 featur
 
 - 部分唯一索引 `uq_score_weight_version_one_active (org_id, kind) WHERE status='active' AND deleted_at IS NULL` —— AC1 的执法点，psql、服务层、并发事务都绕不过。
 - `UNIQUE (org_id, kind, version_no)`；`version_no` 在 `pg_advisory_xact_lock(hashtextextended('sww:<org>:<kind>', 0))` 下取 max+1，并发发号得到 n 与 n+1；软删不回收号码。
+  测试断言的是**等待本身**（`test_numbering_waits_for_the_advisory_lock`）：持锁事务未提交前，第二个事务一秒内拿不到号码；没有锁它立刻返回同一个 1。只比较两个线程最后拿到 [1,2] 不够——那在无锁时也能靠调度碰巧成立。
 - CHECK：`kind IN ('health','match')`；status 七态枚举；`missing_policy IN ('neutral','exclude','zero')`；`version_no >= 1`；active 必须带 `effective_at`；approved / active / retired 必须带 `approved_by` + `approved_at`。
 
 状态机：
@@ -77,11 +78,14 @@ shadow  ───┘                             └─ reject  ─▶ rejected
 
 双重执法，因为规则约束的是**行**而不是某条代码路径：
 
-1. **ORM**（`guards.install_immutable_guard`）：`before_flush` 检查每行 status 的
+1. **ORM**（`guards.install_immutable_guard`）：在 `db.get_engine()` 建 sessionmaker
+   时**安装一次**，应用侧拿到的 session 都带守卫（不是测试专用）。`before_flush` 检查每行 status 的
    「曾经」与「正在」两个值，任一落在 approved/active/retired 而 weights 或
    thresholds 有变更 → `ImmutableAfterApproval`（点名被改字段）。覆盖三种逃逸：
    停留（active→active 改包）、离开（active→retired 顺带改包）、进入
    （candidate→approved 同 flush 改包）。状态流转本身不受限。
+   `tests/test_service.py::test_production_session_factory_*` 用生产工厂断言这两面
+   （拦逃逸 / 放行状态流转）。
 2. **数据库触发器**（迁移 `a2sww002trigger`）：`BEFORE UPDATE` 对
    `OLD.status IN ('approved','active','retired')` 且 payload 有差异的 UPDATE 抛
    SQLSTATE 23514（消息含 `read-only once approved`）。psql 手改同样拦下。
@@ -151,15 +155,15 @@ w.missing_policy # neutral | exclude | zero
 
 ## 证据
 
-- `python -m pytest --no-header --tb=short` → **41 passed, 4 warnings in …s**
+- `python -m pytest --no-header --tb=short` → **43 passed, 2 warnings in …s**
   （本机实测：Python 3.13.14 / SQLAlchemy 2.1.9 / Alembic 1.20.1 /
   psycopg2 2.9.13 / redis-py 8.2.0 / PostgreSQL 17.6 / Redis 6.2.24）
-- `python scripts/mutcheck.py` → **19/19 mutants killed**（缺陷注入：拆部分索引
+- `python scripts/mutcheck.py` → **20/20 mutants killed**（缺陷注入：拆部分索引
   WHERE、删索引、触发器只看 weights / 只看 thresholds / 只盯 active、守卫只查
   新状态 / 只查旧状态 / 漏 thresholds、类型门放行浮点、去掉和 100 门、去掉 5 元
   门（矩阵含和恰为 100 的 4 元/6 元向量，只有长度门能拦）、去掉阈值大小门、去
   advisory lock、activate 去 retire-先落 flush、回滚改成状态回改、缓存不订阅、
-  驱逐全表、TTL 门恒真、服务不广播）
+  驱逐全表、TTL 门恒真、服务不广播、**生产工厂不装 ORM 守卫**）
 - **如实记录一个等价变异**：去掉 `rollback_to` 里显式 `session.flush()` 的变异
   体存活——实测该路径 mapper 发出的顺序本来就是 UPDATE(retire)→INSERT，行为
   不变，属于「无缺陷可守」的等价变异，已从清单移除并在 `mutcheck.py` 注释
