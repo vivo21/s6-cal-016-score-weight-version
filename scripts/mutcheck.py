@@ -212,15 +212,17 @@ def main() -> int:
         return 1
 
     killed = 0
+    skipped = 0
     for name, relpath, old, new in MUTATIONS:
         path = ROOT / relpath
-        # Bytes, not text: write_text() applies the OS newline translation, so a
-        # restored file would come back as CRLF on Windows and show up as a
-        # modified file after a clean mutation run.
+        # Match against LF-normalised text (anchors are written with \n), but
+        # write bytes so the file comes back exactly as it was — write_text()
+        # would rewrite a CRLF file's line endings as a side effect.
         original = path.read_bytes()
-        source = original.decode("utf-8")
+        source = original.decode("utf-8").replace("\r\n", "\n")
         if old not in source:
             print(f"[SKIP-PATTERN] {name}: anchor not found — mutation out of date")
+            skipped += 1
             continue
         path.write_bytes(source.replace(old, new, 1).encode("utf-8"))
         try:
@@ -233,6 +235,11 @@ def main() -> int:
             killed += 1
     total = len(MUTATIONS)
     print(f"mutcheck: {killed}/{total} mutants killed")
+    if skipped:
+        # A stale anchor means the mutation was never applied — reporting a kill
+        # count without it would overstate the evidence.
+        print(f"mutcheck: {skipped} anchor(s) not found — update MUTATIONS before trusting this run")
+        return 1
     return 0 if killed == total else 1
 
 
