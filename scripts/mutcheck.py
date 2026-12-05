@@ -214,15 +214,19 @@ def main() -> int:
     killed = 0
     for name, relpath, old, new in MUTATIONS:
         path = ROOT / relpath
-        original = path.read_text(encoding="utf-8")
-        if old not in original:
+        # Bytes, not text: write_text() applies the OS newline translation, so a
+        # restored file would come back as CRLF on Windows and show up as a
+        # modified file after a clean mutation run.
+        original = path.read_bytes()
+        source = original.decode("utf-8")
+        if old not in source:
             print(f"[SKIP-PATTERN] {name}: anchor not found — mutation out of date")
             continue
-        path.write_text(original.replace(old, new, 1), encoding="utf-8")
+        path.write_bytes(source.replace(old, new, 1).encode("utf-8"))
         try:
             rc = run_suite()
         finally:
-            path.write_text(original, encoding="utf-8")
+            path.write_bytes(original)
         status = "KILLED" if rc != 0 else "SURVIVED (BAD)"
         print(f"[{status}] {name}")
         if rc != 0:
